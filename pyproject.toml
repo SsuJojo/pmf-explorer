@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pmf-explorer"
+version = "0.1.0"
+description = "Open-source, zero-dependency Python parser, extractor, and web file browser for DiskGenius .pmf (VIMG) partition images."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+authors = [{ name = "SsuJojo" }]
+keywords = ["diskgenius", "pmf", "vimg", "ntfs", "fastlz", "forensics", "backup"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Archiving :: Backup",
+    "Topic :: System :: Filesystems",
+    "Topic :: Utilities",
+]
+
+[project.scripts]
+pmf-explorer = "pmf_explorer.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["pmf_explorer*"]
