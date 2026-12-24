@@ -73,3 +73,18 @@ DiskGenius uses standard **FastLZ**:
 - Level is encoded in the upper 3 bits of the first byte: `level = (data[0] >> 5) + 1`.
 - **Level 1 (`level == 1`)**: identical bitstream to `liblzf` (max match offset 8192).
 - **Level 2 (`level == 2`)**: automatically used for larger blocks (typically `> 64 KiB`), adding multi-byte length extension (`while code == 255`) and 16-bit extended match distance when `(ctrl & 31) == 31` and `code == 255`.
+
+## 7. EXT4 `VIMG` Variant
+
+DiskGenius `EXT4` `.pmf` images share the `VIMG` header signature at `0x0000` (with `"EXT4"` at `0x0C`, UTF-16LE volume label at `0x74`, and UTF-16LE partition/backup name at `0x254`), but use a simpler **32-byte index table** and **zlib chunk compression**:
+
+- **Index Header (`0x8600`, 16 bytes)**: `<IIII` (`reserved, entry_count, reserved, timestamp`).
+- **Index Table (`0x8610`, `entry_count * 32` bytes)**: each entry is `<QQQII`:
+  - `inode` (`uint64`): EXT4 inode number (root directory `/` is `2`)
+  - `pmf_off` (`uint64`): offset in the `.pmf` file
+  - `fsize` (`uint64`): logical file/directory size
+  - `reserved` (`uint32`)
+  - `mtime` (`uint32`): Unix timestamp
+- **Record & Data Stream (at `pmf_off`)**: a sequence of `<II` chunks (`ulen, clen`) followed by `clen` bytes of payload (`zlib` stream when `clen != ulen`, raw bytes when `clen == ulen`).
+  - The first chunk decodes to the raw 256-byte EXT4 inode (POSIX mode at `+0x00`, inline fast symlink target at `+0x28` when `size <= 60`).
+  - Subsequent chunks hold the raw file bytes or 4096-byte EXT4 directory blocks (`<IHBB` entries).

@@ -41,7 +41,7 @@ def _cmd_ls(args: argparse.Namespace) -> int:
             print(f"Path not found: {args.path}", file=sys.stderr)
             return 1
         for it in pmf.list_dir(mid):
-            if not args.all and it["name"].startswith("$"):
+            if not args.all and not pmf.is_ext4 and it["name"].startswith("$"):
                 continue
             kind = "DIR " if it["is_dir"] else "FILE"
             print(f"[{kind}] {it['date']}  {format_size(it['size']):>10}  #{it['id']:<8}  {it['name']}")
@@ -85,7 +85,7 @@ def _cmd_extract(args: argparse.Namespace) -> int:
                 if depth >= args.max_depth:
                     return
                 for it in pmf.list_dir(node_id):
-                    if it["name"] in (".", "..") or it["name"].startswith("$"):
+                    if it["name"] in (".", "..") or (not pmf.is_ext4 and it["name"].startswith("$")):
                         continue
                     extract_node(it["id"], os.path.join(dst_path, _safe_name(it["name"])), depth + 1)
             else:
@@ -120,7 +120,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="pmf-explorer", description="Open-source DiskGenius .pmf (VIMG) NTFS parser, extractor, and web previewer.")
+    p = argparse.ArgumentParser(prog="pmf-explorer", description="Open-source DiskGenius .pmf (VIMG) NTFS & EXT4 parser, extractor, and web previewer.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_info = sub.add_parser("info", help="Show VIMG header and index statistics")
