@@ -18,7 +18,6 @@ CLOUD_PLACEHOLDER_MASK = 0x00401000  # FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FI
 DEFAULT_COUNT_OFFSET = 0x107A1
 DEFAULT_EXT4_HEADER_OFFSET = 0x8600
 EXT4_ROOT_INO = 2
-PTP_TABLE_SCAN_END = 0x1000  # .ptp index table starts right after the 0x800 header
 
 
 def _decompress_block(cdata: bytes, ulen: int) -> bytes:
@@ -150,7 +149,6 @@ class PMFReader:
             self.info = self._parse_vimg_header(self.header_raw)
             self.is_ext4 = self.info["filesystem"].upper().startswith("EXT")
             self.is_ptp = True
-            self.parts: List[Tuple[Dict[str, Any], Any]] = []
             self._open_ptp_chain(index_count_offset)
             return
         if magic != b"VIMG":
@@ -160,10 +158,10 @@ class PMFReader:
         self.info = self._parse_vimg_header(self.header_raw)
         self.is_ext4 = self.info["filesystem"].upper().startswith("EXT")
         self.is_ptp = False
-        self.parts = []
         self.by_id: Dict[int, Tuple[int, int, int, int]] = {}
         self.entries: List[Tuple[int, int, int, int]] = []
         self._meta_cache: Dict[int, Dict[str, Any]] = {}
+        self._path_cache: Dict[int, str] = {}
         self._ext4_names: Dict[int, str] = {EXT4_ROOT_INO: "/"}
         self._ext4_parents: Dict[int, int] = {EXT4_ROOT_INO: EXT4_ROOT_INO}
         self._ext4_tree_built = False
@@ -222,6 +220,7 @@ class PMFReader:
         always the newest part). Records are routed to whichever file validates."""
         self.by_id = {}
         self._meta_cache = {}
+        self._path_cache = {}
         self._ext4_names = {EXT4_ROOT_INO: "/"}
         self._ext4_parents = {EXT4_ROOT_INO: EXT4_ROOT_INO}
         self._ext4_tree_built = False
@@ -681,6 +680,14 @@ class PMFReader:
             self._ext4_tree_built = True
 
     def full_path(self, mft_id: int, depth: int = 0) -> str:
+        cached = self._path_cache.get(mft_id)
+        if cached is not None:
+            return cached
+        res = self._full_path_uncached(mft_id, depth)
+        self._path_cache[mft_id] = res
+        return res
+
+    def _full_path_uncached(self, mft_id: int, depth: int = 0) -> str:
         root_id = EXT4_ROOT_INO if self.is_ext4 else 5
         if mft_id == root_id:
             return "/"
@@ -702,6 +709,21 @@ class PMFReader:
             return "/" + m["name"]
         p = self.full_path(m["parent"], depth + 1)
         return ("" if p == "/" else p) + "/" + m["name"]
+
+    def iter_all_files(self) -> List[Tuple[int, int, str]]:
+        """Yield (mft_id, size, full_path) for every stored file, using the global
+        index rather than directory traversal. This is the authoritative file list:
+        DiskGenius does not always store a directory's $INDEX_ALLOCATION (INDX)
+        blocks, so walking the tree misses files that are still fully present."""
+        out = []
+        for mid, fsize, pmf_off, _ts in self.entries:
+            if pmf_off == 0:
+                continue
+            m = self.read_meta(mid)
+            if not m or m["is_dir"]:
+                continue
+            out.append((mid, m["size"], self.full_path(mid)))
+        return out
 
     def read_data(self, mft_id: int, max_bytes: Optional[int] = None) -> bytes:
         m = self.read_meta(mft_id, keep_dec=True)

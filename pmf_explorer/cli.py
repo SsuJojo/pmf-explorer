@@ -82,6 +82,26 @@ def _cmd_extract(args: argparse.Namespace) -> int:
         ok_bytes = 0
         skipped_cloud = 0
         errors = 0
+        seen_ids: set = set()
+
+        def extract_file(node_id: int, m: dict, dst_path: str) -> None:
+            nonlocal ok_files, ok_bytes, skipped_cloud, errors
+            if args.skip_cloud and m["is_cloud_placeholder"]:
+                skipped_cloud += 1
+                return
+            os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
+            try:
+                data = pmf.read_data(node_id)
+                if len(data) != m["size"]:
+                    print(f"[WARN] Size mismatch #{node_id} {dst_path}: got {len(data)} != {m['size']}", file=sys.stderr)
+                    errors += 1
+                with open(dst_path, "wb") as f:
+                    f.write(data)
+                ok_files += 1
+                ok_bytes += len(data)
+            except Exception as e:
+                print(f"[ERR] #{node_id} {dst_path}: {e}", file=sys.stderr)
+                errors += 1
 
         def extract_node(node_id: int, dst_path: str, depth: int = 0) -> None:
             nonlocal ok_files, ok_bytes, skipped_cloud, errors
@@ -97,27 +117,32 @@ def _cmd_extract(args: argparse.Namespace) -> int:
                         continue
                     extract_node(it["id"], os.path.join(dst_path, _safe_name(it["name"])), depth + 1)
             else:
-                if args.skip_cloud and m["is_cloud_placeholder"]:
-                    skipped_cloud += 1
-                    return
-                os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
-                try:
-                    data = pmf.read_data(node_id)
-                    if len(data) != m["size"]:
-                        print(f"[WARN] Size mismatch #{node_id} {dst_path}: got {len(data)} != {m['size']}", file=sys.stderr)
-                        errors += 1
-                    with open(dst_path, "wb") as f:
-                        f.write(data)
-                    ok_files += 1
-                    ok_bytes += len(data)
-                except Exception as e:
-                    print(f"[ERR] #{node_id} {dst_path}: {e}", file=sys.stderr)
-                    errors += 1
+                seen_ids.add(node_id)
+                extract_file(node_id, m, dst_path)
 
         target_dst = args.output
         if not meta["is_dir"] and os.path.isdir(target_dst):
             target_dst = os.path.join(target_dst, _safe_name(meta["name"]))
         extract_node(mid, target_dst)
+
+        # Directory traversal can miss files when DiskGenius did not store a
+        # directory's $INDEX_ALLOCATION blocks. Backfill anything the global index
+        # knows about that lives under the extracted root path.
+        if meta["is_dir"]:
+            root_path = pmf.full_path(mid).rstrip("/") or "/"
+            prefix = root_path if root_path.endswith("/") else root_path + "/"
+            for fid, fsz, fpath in pmf.iter_all_files():
+                if fid in seen_ids:
+                    continue
+                if not fpath.startswith(prefix):
+                    continue
+                rel = fpath[len(prefix):]
+                dst = os.path.join(target_dst, *[_safe_name(p) for p in rel.split("/") if p])
+                fm = pmf.read_meta(fid)
+                if fm and not fm["is_dir"]:
+                    seen_ids.add(fid)
+                    extract_file(fid, fm, dst)
+
         print(f"Extracted {ok_files} files ({format_size(ok_bytes)}), skipped_cloud={skipped_cloud}, errors={errors}")
     return 0 if errors == 0 else 2
 
