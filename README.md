@@ -21,6 +21,13 @@ An open-source, **zero-dependency** Python parser, file browser, lossless extrac
 git clone https://github.com/SsuJojo/pmf-explorer.git
 cd pmf-explorer
 pip install .
+# or, without installing: python -m pmf_explorer --help
+```
+
+Prebuilt packages are attached to each [GitHub Release](https://github.com/SsuJojo/pmf-explorer/releases) (`pmf_explorer-<version>-py3-none-any.whl` and `pmf_explorer-<version>.tar.gz`):
+
+```bash
+pip install https://github.com/SsuJojo/pmf-explorer/releases/latest/download/pmf_explorer-0.2.0-py3-none-any.whl
 ```
 
 Or run directly without installing:

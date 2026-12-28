@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pmf-explorer"
-version = "0.1.0"
+version = "0.2.0"
 description = "Open-source, zero-dependency Python parser, extractor, and web file browser for DiskGenius .pmf (VIMG) partition images."
 readme = "README.md"
 license = { file = "LICENSE" }
