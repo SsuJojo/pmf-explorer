@@ -1,6 +1,6 @@
 # pmf-explorer
 
-An open-source, **zero-dependency** Python parser, file browser, lossless extractor, and mobile-friendly web previewer for **DiskGenius `.pmf` (`VIMG`) NTFS partition backup images**.
+An open-source, **zero-dependency** Python parser, file browser, lossless extractor, and mobile-friendly web previewer for **DiskGenius `.pmf` (`VIMG`) NTFS / EXT4 partition backup images**, including `.ptp` (`VITP`) increment parts.
 
 > Read-only by design: never modifies your `.pmf` image, requires no DiskGenius installation, and works on Windows, macOS, and Linux.
 
@@ -10,6 +10,7 @@ An open-source, **zero-dependency** Python parser, file browser, lossless extrac
 - **FastLZ Level 1 & Level 2 decompressor** (`pmf_explorer/fastlz.py`) — handles both metadata blocks and large (>64 KiB) compressed file chunks.
 - **Instant directory browsing** — reads the 68-byte global index table + NTFS `FILE0` / `$INDEX_ROOT` / `$INDEX_ALLOCATION` (`INDX`) directly without extracting the whole partition.
 - **Byte-exact file extraction** — supports both non-resident chunked streams and small NTFS resident `$DATA` files, with automatic detection/skipping of OneDrive cloud-only placeholders (`FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | OFFLINE`).
+- **Automatic `.ptp` increment support** — opening either `X.pmf` or `X-<timestamp>.ptp` auto-pairs the backup set, adopts the newest part's refreshed master index, and routes every record to the file that actually stores it (header-validated, since part offset ranges overlap). Newer zlib-compressed (`0x13`) backups are detected automatically alongside FastLZ.
 - **Mobile-friendly Web UI & live preview** (`serve`) — browse, search, download, and preview images, PDFs, audio/video, text/code, and Office documents (`.docx`, `.pptx`, `.xlsx`) directly from inside a `.pmf` image over LAN or Tailscale.
 
 ## Installation
@@ -62,7 +63,7 @@ See [docs/SPEC.md](docs/SPEC.md) for the reverse-engineered `VIMG` header, 68-by
 ## Limitations
 
 - Currently verified on **NTFS** `.pmf` partition images created by DiskGenius v5.x–v6.x.
-- Encrypted/password-protected `.pmf` files and non-NTFS filesystems (FAT32/ext4) are not yet supported.
+- Encrypted/password-protected `.pmf` files and FAT32 images are not yet supported.
 - This project is an independent community effort and is not affiliated with or endorsed by DiskGenius / Eassos.
 
 ## License

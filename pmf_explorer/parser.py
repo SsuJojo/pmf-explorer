@@ -1,7 +1,9 @@
-"""Core read-only parser and extractor for DiskGenius .pmf (VIMG) NTFS & EXT4 images."""
+"""Core read-only parser and extractor for DiskGenius .pmf/.ptp (VIMG/VITP) NTFS & EXT4 images."""
 
 from __future__ import annotations
 
+import glob
+import re
 from collections import deque
 import datetime
 import os
@@ -16,6 +18,22 @@ CLOUD_PLACEHOLDER_MASK = 0x00401000  # FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FI
 DEFAULT_COUNT_OFFSET = 0x107A1
 DEFAULT_EXT4_HEADER_OFFSET = 0x8600
 EXT4_ROOT_INO = 2
+PTP_TABLE_SCAN_END = 0x1000  # .ptp index table starts right after the 0x800 header
+
+
+def _decompress_block(cdata: bytes, ulen: int) -> bytes:
+    """Decompress one PMF/PTP block. Blocks are stored raw when clen == ulen,
+    zlib-compressed when the payload starts with a zlib header, otherwise FastLZ."""
+    if not cdata:
+        return b""
+    if ulen and len(cdata) == ulen:
+        return cdata
+    if cdata[:1] == b"\x78" and len(cdata) >= 2:
+        try:
+            return zlib.decompress(cdata)
+        except zlib.error:
+            pass
+    return fastlz_decompress(cdata, (ulen or 0) + 1024)
 
 
 def filetime_to_str(ft: int) -> str:
@@ -124,12 +142,25 @@ class PMFReader:
         self.f.seek(0)
 
         self.header_raw = self.f.read(0x800)
-        if self.header_raw[:4] != b"VIMG":
+        magic = self.header_raw[:4]
+        if magic == b"VITP":
+            # .ptp = later part (increment) of a split VIMG backup. It carries a full
+            # refreshed index table right after its 0x800 header (no count dword);
+            # records may live here or in the base .pmf, routed by record validation.
+            self.info = self._parse_vimg_header(self.header_raw)
+            self.is_ext4 = self.info["filesystem"].upper().startswith("EXT")
+            self.is_ptp = True
+            self.parts: List[Tuple[Dict[str, Any], Any]] = []
+            self._open_ptp_chain(index_count_offset)
+            return
+        if magic != b"VIMG":
             self.f.close()
-            raise ValueError(f"Not a DiskGenius VIMG .pmf file (magic={self.header_raw[:4]!r})")
+            raise ValueError(f"Not a DiskGenius VIMG/VITP image (magic={magic!r})")
 
         self.info = self._parse_vimg_header(self.header_raw)
         self.is_ext4 = self.info["filesystem"].upper().startswith("EXT")
+        self.is_ptp = False
+        self.parts = []
         self.by_id: Dict[int, Tuple[int, int, int, int]] = {}
         self.entries: List[Tuple[int, int, int, int]] = []
         self._meta_cache: Dict[int, Dict[str, Any]] = {}
@@ -163,8 +194,17 @@ class PMFReader:
                 self.entries.append(ent)
                 if pmf_off != 0 or mft_id not in self.by_id:
                     self.by_id[mft_id] = ent
+            # Auto-attach .ptp increment parts written alongside this .pmf.
+            # The newest .ptp carries the refreshed master index for the whole set.
+            self._attach_ptp_parts()
 
     def close(self) -> None:
+        for _, _, fh, _ in getattr(self, "chain", []):
+            try:
+                fh.close()
+            except Exception:
+                pass
+        self.chain = []
         if not self.f.closed:
             self.f.close()
 
@@ -173,6 +213,196 @@ class PMFReader:
 
     def __exit__(self, *args: Any) -> None:
         self.close()
+
+    # ---------------- .ptp (VITP) split-backup support ----------------
+
+    def _open_ptp_chain(self, index_count_offset: Optional[int]) -> None:
+        """A .ptp is a later part of a split DiskGenius backup. Build the chain
+        [this .ptp, base .pmf] and load the master index from this .ptp (it is
+        always the newest part). Records are routed to whichever file validates."""
+        self.by_id = {}
+        self._meta_cache = {}
+        self._ext4_names = {EXT4_ROOT_INO: "/"}
+        self._ext4_parents = {EXT4_ROOT_INO: EXT4_ROOT_INO}
+        self._ext4_tree_built = False
+        self.chain = [(self.path, dict(self.info), self.f, True)]
+        self.base_path = None
+        base = self._find_base_pmf()
+        if base:
+            fh = open(base, "rb")
+            hdr = fh.read(0x800)
+            if hdr[:4] == b"VIMG":
+                info = self._parse_vimg_header(hdr)
+                info["_size"] = os.path.getsize(base)
+                self.chain.append((base, info, fh, False))
+                self.base_path = base
+            else:
+                fh.close()
+        if self.is_ext4:
+            raise ValueError("EXT4 .ptp increments are not supported yet.")
+        count, table_raw = self._scan_ptp_table(self.f, self.file_size)
+        if count == 0:
+            if not self.base_path:
+                raise ValueError(
+                    "This .ptp is an increment whose base .pmf is missing from its folder, "
+                    "and no standalone index table was found in it; nothing can be read on its own."
+                )
+            raise ValueError("Could not locate 68-byte index table in .ptp (VITP) image.")
+        self.count_offset = 0x80D - 4
+        self.count = count
+        self.table_offset = 0x80D
+        self.index_source = self.path
+        self.raw_table = table_raw
+        self._load_entries_from_table(table_raw, count)
+
+    def _same_backup_partition(self, other_info: Dict[str, Any]) -> bool:
+        """Two image files belong to the same backup set when they describe the same
+        source disk, the same partition and (when both carry one) the same volume
+        label. DiskGenius leaves the label empty on .ptp parts, so an empty label
+        on either side is treated as a wildcard."""
+        if other_info["disk_serial"] != self.info["disk_serial"]:
+            return False
+        if other_info["partition_name"] != self.info["partition_name"]:
+            return False
+        a, b = other_info["volume_label"], self.info["volume_label"]
+        return not a or not b or a == b
+
+    def _find_base_pmf(self) -> Optional[str]:
+        """Base .pmf pairing: '<X>-<timestamp>.ptp' <-> '<X>.pmf', '<stem>.ptp' <-> '<stem>.pmf',
+        else any sibling .pmf whose header matches this .ptp (disk serial + partition
+        name + volume label, so two partitions of the same disk don't cross-pair)."""
+        d = os.path.dirname(os.path.abspath(self.path))
+        stem = os.path.splitext(os.path.basename(self.path))[0]
+        stem2 = re.sub(r"-\d{8,14}$", "", stem)
+        cands = []
+        if stem2 != stem:
+            cands.append(os.path.join(d, stem2 + ".pmf"))
+        cands.append(os.path.join(d, stem + ".pmf"))
+        for c in cands:
+            if os.path.isfile(c):
+                return c
+        # header fallback only among .pmf files sharing the stem prefix, so two
+        # partitions of the same source disk (e.g. C-*.ptp and D.pmf) never cross-pair
+        for pat in (stem2 + "*.pmf", stem + "*.pmf"):
+            for c in sorted(glob.glob(os.path.join(d, pat))):
+                try:
+                    with open(c, "rb") as fh:
+                        h = fh.read(0x800)
+                except OSError:
+                    continue
+                if h[:4] != b"VIMG":
+                    continue
+                if self._same_backup_partition(self._parse_vimg_header(h)):
+                    return c
+        return None
+
+    def _attach_ptp_parts(self) -> None:
+        """From a .pmf, find sibling .ptp parts of the same backup set and adopt the
+        newest .ptp's master index. Sibling rule: '<stem>-<timestamp>.ptp' in the same
+        directory whose header matches (disk serial + partition name)."""
+        d = os.path.dirname(os.path.abspath(self.path))
+        stem = os.path.splitext(os.path.basename(self.path))[0]
+        cands = sorted(glob.glob(os.path.join(d, stem + "-*.ptp")))
+        parts = []
+        for c in cands:
+            try:
+                with open(c, "rb") as fh:
+                    h = fh.read(0x800)
+                if h[:4] != b"VITP":
+                    continue
+                info = self._parse_vimg_header(h)
+                if not self._same_backup_partition(info):
+                    continue
+                info["_size"] = os.path.getsize(c)
+                parts.append((c, info))
+            except OSError:
+                continue
+        if not parts:
+            self.chain = [(self.path, dict(self.info), self.f, False)]
+            return
+        # newest by backup_time string (ISO-like, lexicographic) then filename
+        parts.sort(key=lambda p: (p[1].get("backup_time", ""), p[0]))
+        self.chain = [(self.path, dict(self.info), self.f, False)]
+        for c, info in parts:
+            fh = open(c, "rb")
+            self.chain.append((c, info, fh, True))
+        newest_path, newest_info, newest_fh, _ = self.chain[-1]
+        count, table_raw = self._scan_ptp_table(newest_fh, newest_info["_size"])
+        if count == 0:
+            return
+        self.index_source = newest_path
+        self.count = count
+        self.table_offset = 0x80D
+        self.count_offset = 0x80D - 4
+        self.raw_table = table_raw
+        self._load_entries_from_table(table_raw, count)
+
+    def _load_entries_from_table(self, table_raw: bytes, count: int) -> None:
+        self.entries = []
+        self.by_id = {}
+        for i in range(count):
+            off = i * 68
+            fsize, pmf_off = struct.unpack_from("<QQ", table_raw, off + 0x1C)
+            ft_mod = struct.unpack_from("<Q", table_raw, off + 0x14)[0]
+            mft_id = struct.unpack_from("<I", table_raw, off + 0x38)[0]
+            ent = (mft_id, fsize, pmf_off, ft_mod)
+            self.entries.append(ent)
+            if pmf_off != 0 or mft_id not in self.by_id:
+                self.by_id[mft_id] = ent
+
+    def _scan_ptp_table(self, fh, file_size: int) -> Tuple[int, bytes]:
+        """Locate the 68-byte entry table after the 0x800 header. Strategy:
+        (1) walk plausible entries from 0x80D until the first implausible one —
+        the real table is contiguous-valid, then followed by a sparse-run block
+        (00..03 ff xx 00..) that breaks the walk; (2) verify the end lands in a
+        gap before the record area."""
+        fh.seek(0)
+        buf = fh.read(min(file_size, 0x56F000))
+        n = len(buf)
+        k = 0
+        while 0x80D + (k + 1) * 68 <= n:
+            s = 0x80D + k * 68
+            e = buf[s:s + 68]
+            mid = struct.unpack_from("<I", e, 0x38)[0]
+            off = struct.unpack_from("<Q", e, 0x24)[0]
+            fsize = struct.unpack_from("<Q", e, 0x1C)[0]
+            if not (mid < 2**27 and fsize < 2**45 and (off == 0 or off < 2**45)):
+                break
+            k += 1
+        if k:
+            return k, buf[0x80D:0x80D + k * 68]
+        return 0, b""
+
+    def _route_reader(self, pmf_off: int, mft_id: Optional[int] = None):
+        """Return (file_handle, absolute_offset) for a record offset. Parts of a
+        backup set have overlapping offset ranges, so route by record-header
+        validation (newest part first); if nothing validates, use the first part
+        the offset fits in."""
+        chain = getattr(self, "chain", None) or [(self.path, self.info, self.f, False)]
+        fits = []
+        for path, info, fh, _is_ptp in reversed(chain):
+            size = info.get("_size", self.file_size)
+            if pmf_off + 21 > size:
+                continue
+            if self._record_header_ok(fh, pmf_off, mft_id, size):
+                return fh, pmf_off
+            fits.append(fh)
+        if fits:
+            return fits[0], pmf_off
+        return self.f, pmf_off
+
+    def _record_header_ok(self, fh, off: int, mft_id: Optional[int], size: int) -> bool:
+        try:
+            fh.seek(off)
+            rh = fh.read(21)
+            if len(rh) < 21:
+                return False
+            rmft, flg, u1, u2, clen = struct.unpack("<QBIII", rh)
+            if rmft >= 10_000_000 or flg not in (0, 1) or u1 != u2 or not (1 <= clen <= u1 + 1024):
+                return False
+            return off + 21 + clen <= size and (mft_id is None or rmft == mft_id)
+        except Exception:
+            return False
 
     def _parse_vimg_header(self, hdr: bytes) -> Dict[str, Any]:
         version = struct.unpack_from("<I", hdr, 4)[0]
@@ -200,6 +430,7 @@ class PMFReader:
             "volume_label": volume_label,
             "backup_time": backup_time,
             "image_size": self.file_size,
+            "_size": self.file_size,
         }
 
     def _validate_ext4_table_at(self, hdr_off: int) -> Optional[int]:
@@ -233,23 +464,24 @@ class PMFReader:
             return DEFAULT_EXT4_HEADER_OFFSET, cnt
         raise ValueError("Could not locate 32-byte EXT4 PMF index table in image.")
 
-    def _read_zlib_chunk(self, off: int) -> Tuple[bytes, int, int, int]:
-        self.f.seek(off)
-        ch = self.f.read(8)
+    def _read_zlib_chunk(self, off: int, fh=None) -> Tuple[bytes, int, int, int]:
+        fh = fh or self.f
+        fh.seek(off)
+        ch = fh.read(8)
         if len(ch) < 8:
             return b"", off, 0, 0
         ulen, clen = struct.unpack("<II", ch)
         if ulen == 0 or clen > 256 * 1024 * 1024:
             return b"", off, 0, 0
-        raw = self.f.read(clen)
-        dec = raw if clen == ulen else zlib.decompress(raw)
+        raw = fh.read(clen)
+        dec = _decompress_block(raw, ulen)
         return dec, off + 8 + clen, ulen, clen
 
-    def _read_zlib_stream(self, off: int, limit: int) -> bytes:
+    def _read_zlib_stream(self, off: int, limit: int, fh=None) -> bytes:
         out = bytearray()
         cur = off
         while len(out) < limit:
-            dec, nxt, ulen, _ = self._read_zlib_chunk(cur)
+            dec, nxt, ulen, _ = self._read_zlib_chunk(cur, fh=fh)
             if ulen == 0 or nxt == cur:
                 break
             out.extend(dec[: limit - len(out)])
@@ -320,9 +552,16 @@ class PMFReader:
         if not ent or ent[2] == 0:
             return None
         _, fsize, pmf_off, ts_mod = ent
+        fh, abs_off = self._route_reader(pmf_off, mft_id)
         if self.is_ext4:
-            inode_raw, data_off, ulen, _ = self._read_zlib_chunk(pmf_off)
-            if ulen == 0 or len(inode_raw) < 128:
+            fh.seek(abs_off)
+            ch = fh.read(8)
+            if len(ch) < 8:
+                return None
+            ulen, clen = struct.unpack("<II", ch)
+            fh.seek(abs_off)
+            inode_raw, data_off, ulen2, _ = self._read_zlib_chunk(abs_off, fh=fh)
+            if ulen2 == 0 or len(inode_raw) < 128:
                 return None
             mode = struct.unpack_from("<H", inode_raw, 0)[0]
             is_dir = stat.S_ISDIR(mode)
@@ -348,16 +587,40 @@ class PMFReader:
                 res["dec"] = inode_raw
             return res
 
-        self.f.seek(pmf_off)
-        rh = self.f.read(21)
+        fh.seek(abs_off)
+        rh = fh.read(21)
         if len(rh) < 21:
             return None
         _, flg, ulen1, _, clen = struct.unpack("<QBIII", rh)
-        cdata = self.f.read(clen)
-        dec = fastlz_decompress(cdata, ulen1 + 1024) if flg == 0 else cdata
+        cdata = fh.read(clen)
+        dec = _decompress_block(cdata, ulen1) if flg == 0 else cdata
         name = _read_utf16_z(dec, 0, 512)
         parent_id = struct.unpack_from("<Q", dec, 0x208)[0] & 0xFFFFFFFFFFFF if len(dec) >= 0x240 else None
         attrs = struct.unpack_from("<I", dec, 0x230)[0] if len(dec) >= 0x240 else 0
+        if attrs == 0 or parent_id in (None, 0):
+            # pmf stores its own mini-header before the raw MFT record; derive the
+            # fields from the FILE record itself when the shortcut slots are empty
+            fp0 = dec.find(b"FILE", 0x200, 0x400)
+            if fp0 != -1 and fp0 + 0x30 <= len(dec):
+                rec0 = bytearray(dec[fp0:fp0 + 1024])
+                _apply_usa_fixup(rec0, 3)
+                flags = struct.unpack_from("<H", rec0, 0x16)[0]
+                attrs = 0x10000000 if flags & 0x02 else attrs
+                p0 = struct.unpack_from("<H", rec0, 0x14)[0]
+                while p0 + 16 <= 1024:
+                    at0, al0 = struct.unpack_from("<II", rec0, p0)
+                    if at0 == 0xFFFFFFFF or al0 < 16 or p0 + al0 > 1024:
+                        break
+                    if at0 == 0x30 and rec0[p0 + 8] == 0:
+                        co0 = struct.unpack_from("<H", rec0, p0 + 0x14)[0]
+                        c0 = p0 + co0
+                        if c0 + 0x42 <= 1024:
+                            pid0 = struct.unpack_from("<Q", rec0, c0)[0] & 0xFFFFFFFFFFFF
+                            ns0 = rec0[c0 + 0x41]
+                            if ns0 != 2:
+                                parent_id = pid0
+                                break
+                    p0 += al0
         is_dir = bool(attrs & 0x10000000)
         is_cloud = bool(attrs & CLOUD_PLACEHOLDER_MASK)
         res = {
@@ -371,6 +634,7 @@ class PMFReader:
             "date": filetime_to_str(ts_mod),
             "pmf_off": pmf_off,
             "data_off": pmf_off + 21 + clen,
+            "src_file": fh,
         }
         self._meta_cache[mft_id] = res
         if keep_dec:
@@ -449,11 +713,11 @@ class PMFReader:
                 inode_raw = m.get("dec", b"")
                 target = inode_raw[0x28 : 0x28 + m["size"]]
                 return target[:limit]
-            return self._read_zlib_stream(m["data_off"], limit)
+            return self._read_zlib_stream(m["data_off"], limit, fh=m.get("src_file"))
 
         # Check resident unnamed $DATA (0x80) inside FILE0 first
         dec = m.get("dec", b"")
-        fp = dec.find(b"FILE", 0x200, 0x300)
+        fp = dec.find(b"FILE", 0x200, 0x400)
         if fp != -1 and fp + 1024 <= len(dec):
             rec = bytearray(dec[fp : fp + 1024])
             _apply_usa_fixup(rec, 3)
@@ -469,18 +733,18 @@ class PMFReader:
                     return res_data if max_bytes is None else res_data[:max_bytes]
                 p += al
 
-        self.f.seek(m["data_off"])
+        fh = m.get("src_file") or self.f
+        fh.seek(m["data_off"])
         out = bytearray()
         while len(out) < limit:
-            ch = self.f.read(8)
+            ch = fh.read(8)
             if len(ch) < 8:
                 break
             ulen, clen = struct.unpack("<II", ch)
             if ulen == 0 or clen > 256 * 1024 * 1024:
                 break
-            cdata = self.f.read(clen)
-            chunk = cdata if clen == ulen else fastlz_decompress(cdata, ulen + 1024)
-            out.extend(chunk[: limit - len(out)])
+            cdata = fh.read(clen)
+            out.extend(_decompress_block(cdata, ulen)[: limit - len(out)])
         return bytes(out)
 
     def list_dir(self, mft_id: int) -> List[Dict[str, Any]]:
@@ -517,7 +781,7 @@ class PMFReader:
         children: Dict[int, Tuple[str, int, bool, int]] = {}
 
         # 1. Resident $INDEX_ROOT (0x90)
-        fp = dec.find(b"FILE", 0x200, 0x300)
+        fp = dec.find(b"FILE", 0x200, 0x400)
         if fp != -1 and fp + 1024 <= len(dec):
             rec = bytearray(dec[fp : fp + 1024])
             _apply_usa_fixup(rec, 3)

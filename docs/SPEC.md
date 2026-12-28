@@ -88,3 +88,13 @@ DiskGenius `EXT4` `.pmf` images share the `VIMG` header signature at `0x0000` (w
 - **Record & Data Stream (at `pmf_off`)**: a sequence of `<II` chunks (`ulen, clen`) followed by `clen` bytes of payload (`zlib` stream when `clen != ulen`, raw bytes when `clen == ulen`).
   - The first chunk decodes to the raw 256-byte EXT4 inode (POSIX mode at `+0x00`, inline fast symlink target at `+0x28` when `size <= 60`).
   - Subsequent chunks hold the raw file bytes or 4096-byte EXT4 directory blocks (`<IHBB` entries).
+
+## 8. `.ptp` Increment Parts (`VITP`)
+
+DiskGenius writes a partition backup as a set: a base `X.pmf` (`VIMG`) plus zero or more increment parts `X-<yyyyMMddHHmmss>.ptp` (`VITP`). All parts share the same 68-byte index entry layout and the same record/chunk encoding as sections 3-5; they differ in where the index lives and how records are addressed.
+
+- **Header (`0x0000`, 0x800 bytes)**: identical field layout to `VIMG` (section 2) with magic `VITP`. The volume label is usually empty on `.ptp` parts, so parts are paired by file-name prefix (`X-<ts>.ptp` <-> `X.pmf`) and then confirmed by source disk serial + partition name.
+- **Master index (`0x080D`)**: the newest `.ptp` carries a *full refreshed* 68-byte index table for the whole partition starting at `0x080D` (no count dword; entries are read until an implausible entry or the sparse-run block that follows the table). It supersedes the base `.pmf`'s own index, which only marks the records stored in that file.
+- **Record addressing**: a `pmf_off` in any part's index may point into *any* file of the set - the offset ranges overlap - so the reader routes by record-header validation (section 4): the part whose 21-byte header at `pmf_off` matches the entry's `mft_id` owns the record. Entries with `pmf_off == 0` have no stored record.
+- **Compression**: on newer backups (`VIMG` version `0x13`, observed 2024) record metadata and data chunks are **zlib** streams (`78 01 ...`) rather than FastLZ; the decoder sniffs the zlib header and falls back to FastLZ otherwise.
+- **Orphan increments**: a `.ptp` without its base `.pmf` can only expose records stored inside itself; the master index still lists the whole partition but most entries are unreadable.

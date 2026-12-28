@@ -31,6 +31,14 @@ def _cmd_info(args: argparse.Namespace) -> int:
         print(f"Backup Time    : {pmf.info['backup_time']}")
         print(f"Index Table    : offset={hex(pmf.table_offset)}, entries={pmf.count:,} ({len(non_empty):,} active)")
         print(f"Logical Size   : {format_size(logical)}")
+        chain = getattr(pmf, "chain", None) or []
+        if len(chain) > 1:
+            print(f"Backup Chain   : {len(chain)} file(s), master index from {os.path.basename(getattr(pmf, 'index_source', chain[-1][0]))}")
+            for path, info, _, is_ptp in chain:
+                kind = "ptp increment" if is_ptp else "pmf base"
+                print(f"  [{kind:>13}] {path}  ({format_size(info.get('_size', 0))})")
+        elif getattr(pmf, "is_ptp", False):
+            print("Backup Chain   : .ptp without a sibling .pmf base; only records stored in this file are readable")
     return 0
 
 
@@ -120,7 +128,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="pmf-explorer", description="Open-source DiskGenius .pmf (VIMG) NTFS & EXT4 parser, extractor, and web previewer.")
+    p = argparse.ArgumentParser(prog="pmf-explorer", description="Open-source DiskGenius .pmf/.ptp (VIMG/VITP) NTFS & EXT4 parser, extractor, and web previewer.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_info = sub.add_parser("info", help="Show VIMG header and index statistics")
@@ -161,4 +169,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
