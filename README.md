@@ -10,6 +10,8 @@ An open-source, **zero-dependency** Python parser, file browser, lossless extrac
 - **FastLZ Level 1 & Level 2 decompressor** (`pmf_explorer/fastlz.py`) — handles both metadata blocks and large (>64 KiB) compressed file chunks.
 - **Instant directory browsing** — reads the 68-byte global index table + NTFS `FILE0` / `$INDEX_ROOT` / `$INDEX_ALLOCATION` (`INDX`) directly without extracting the whole partition.
 - **Byte-exact file extraction** — supports both non-resident chunked streams and small NTFS resident `$DATA` files, with automatic detection/skipping of OneDrive cloud-only placeholders (`FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | OFFLINE`).
+- **Complete extraction** — `extract` walks the directory tree *and* backfills from the authoritative 68-byte global index, so files are recovered even when DiskGenius did not store a directory's `$INDEX_ALLOCATION` (`INDX`) blocks. Directory traversal alone can silently miss most of a subtree on real-world images.
+- **Fast path resolution** — `full_path` results are cached, so listing the largest files or resolving deep paths does not re-walk the parent chain for every entry.
 - **Automatic `.ptp` increment support** — opening either `X.pmf` or `X-<timestamp>.ptp` auto-pairs the backup set, adopts the newest part's refreshed master index, and routes every record to the file that actually stores it (header-validated, since part offset ranges overlap). Newer zlib-compressed (`0x13`) backups are detected automatically alongside FastLZ.
 - **Mobile-friendly Web UI & live preview** (`serve`) — browse, search, download, and preview images, PDFs, audio/video, text/code, and Office documents (`.docx`, `.pptx`, `.xlsx`) directly from inside a `.pmf` image over LAN or Tailscale.
 
@@ -49,6 +51,8 @@ pmf-explorer extract backup.pmf -p /Users/Alice/Documents -o ./recovered_docs
 pmf-explorer extract backup.pmf --id 64733 -o ./recovered.docx
 ```
 
+> Note: extracting a large directory can take a while, because the global-index backfill reads each record's metadata to rebuild its full path. That is the price of completeness — it is what recovered 4,768 files (3.08 GB) from a real image whose directory tree only exposed 345 of them.
+
 ### 4. Launch the Web Browser & Live Previewer
 ```bash
 pmf-explorer serve backup.pmf --host 127.0.0.1 --port 8765
@@ -60,10 +64,13 @@ pmf-explorer serve backup.pmf --host 100.x.y.z --port 8765 --path /Users/Alice/D
 
 See [docs/SPEC.md](docs/SPEC.md) for the reverse-engineered `VIMG` header, 68-byte global index table, 21-byte record header, FastLZ chunking, and NTFS integration details.
 
+Also covered in the spec: EXT4 images, `.ptp` increment parts, and why directory traversal alone is not a complete file list (section 9).
+
 ## Limitations
 
-- Currently verified on **NTFS** `.pmf` partition images created by DiskGenius v5.x–v6.x.
+- Currently verified on **NTFS** and **EXT4** `.pmf` partition images created by DiskGenius v5.x–v6.x, including `.ptp` increment parts.
 - Encrypted/password-protected `.pmf` files and FAT32 images are not yet supported.
+- Orphan `.ptp` increments (base `.pmf` missing) can only expose records stored inside the part itself.
 - This project is an independent community effort and is not affiliated with or endorsed by DiskGenius / Eassos.
 
 ## License

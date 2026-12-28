@@ -98,3 +98,16 @@ DiskGenius writes a partition backup as a set: a base `X.pmf` (`VIMG`) plus zero
 - **Record addressing**: a `pmf_off` in any part's index may point into *any* file of the set - the offset ranges overlap - so the reader routes by record-header validation (section 4): the part whose 21-byte header at `pmf_off` matches the entry's `mft_id` owns the record. Entries with `pmf_off == 0` have no stored record.
 - **Compression**: on newer backups (`VIMG` version `0x13`, observed 2024) record metadata and data chunks are **zlib** streams (`78 01 ...`) rather than FastLZ; the decoder sniffs the zlib header and falls back to FastLZ otherwise.
 - **Orphan increments**: a `.ptp` without its base `.pmf` can only expose records stored inside itself; the master index still lists the whole partition but most entries are unreadable.
+
+## 9. Extraction Completeness: `$INDEX_ALLOCATION` Is Optional
+
+Walking the directory tree (`$INDEX_ROOT` + `$INDEX_ALLOCATION` / `INDX`) is **not** a complete enumeration of the files in a `.pmf`. DiskGenius does not always write an `INDX` block for every directory, especially deep directory trees with many small files. On a real 2024 backup image, tree traversal reached only 345 of 4,768 files under one subtree; the remaining 4,423 files (92%) were present in the image and fully readable, but unreachable through directory entries.
+
+The **68-byte global index table (section 3)** is the authoritative list: every stored file has exactly one entry with a non-zero `pmf_off`, and each entry's MFT record carries its parent reference (section 4.2, `0x208`), so a full path can be reconstructed for any entry without touching directory indexes.
+
+`extract` therefore does both:
+
+1. Walk the directory tree (fast, preserves the on-disk directory structure).
+2. Enumerate `iter_all_files()` from the global index and backfill every file under the extracted root that step 1 missed.
+
+The backfill reads one record header per index entry to rebuild paths, which is why extracting a large directory is slower than a pure tree walk. Skipping it trades completeness for speed; there is no flag to disable it because a silently partial restore is worse than a slow one.
